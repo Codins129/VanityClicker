@@ -1,0 +1,119 @@
+// Entry point: a frameless GDI+ window that drives the click engine and, when a held-item
+// gate is enabled, injects the agent into javaw. WndProc forwards input to ui.cpp and reacts
+// to the engine's WM_VC_STATECHANGED by repainting and persisting.
+#include "ui.h"
+#include "clicker.h"
+#include "config.h"
+#include "inject.h"
+#include <windows.h>
+#include <windowsx.h>
+#include <string>
+
+static const wchar_t* kClass = L"VanityClickerWnd";
+static const int      CORNER = 28;   // rounded-corner diameter (RAD * 2)
+static std::wstring   g_agentPath;
+
+static std::wstring agentDllPath() {
+    wchar_t p[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s = p; size_t k = s.find_last_of(L"\\/");
+    return (k == std::wstring::npos ? L"." : s.substr(0, k)) + L"\\vanityagent.dll";
+}
+
+static void applyRegion(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, CORNER, CORNER), TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, 1, 120, nullptr);
+        return 0;
+    case WM_TIMER: {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        static int tick = 0;
+        if (++tick % 8 == 0 && (g_set.left.gate || g_set.right.gate))   // ~1 s
+            ensureAgentInjected(g_agentPath.c_str());
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+        uiPaint(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_SIZE:
+        applyRegion(hwnd);
+        return 0;
+    case WM_LBUTTONDOWN: uiOnLDown(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
+    case WM_LBUTTONUP:   uiOnLUp(hwnd);                                       return 0;
+    case WM_MOUSEMOVE:   uiOnMove(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));  return 0;
+    case WM_MOUSELEAVE:  uiOnLeave(hwnd);                                     return 0;
+    case WM_RBUTTONDOWN: uiOnRDown(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
+    case WM_CHAR:        uiOnChar(hwnd, (wchar_t)wp);                         return 0;
+
+    case WM_VC_STATECHANGED:   // engine toggled a channel or finished a rebind
+        saveSettings(g_set);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_EXITSIZEMOVE: {     // persist window position after a drag
+        RECT rc; GetWindowRect(hwnd, &rc);
+        g_set.winX = rc.left; g_set.winY = rc.top;
+        saveSettings(g_set);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    loadSettings(g_set);
+    g_agentPath = agentDllPath();
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = hInst;
+    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClass;
+    wc.hIcon = (HICON)LoadImageW(nullptr, L"assets\\app.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW, kClass, L"VanityClicker", WS_POPUP,
+        g_set.winX, g_set.winY, uiWidth(), uiHeight(),
+        nullptr, nullptr, hInst, nullptr);
+    if (!hwnd) return 1;
+
+    uiLayout();
+    uiInit(hwnd);
+    applyRegion(hwnd);
+    installMouseHook(hwnd);
+    startEngine(hwnd);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    stopEngine();
+    removeMouseHook();
+    saveSettings(g_set);
+    uiShutdown();
+    return 0;
+}
