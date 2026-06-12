@@ -1,0 +1,5 @@
+// Links the icon and logo into VanityClicker.exe so it ships self-contained.
+#include "resource.h"
+
+IDI_APPICON ICON   "assets/app.ico"
+IDR_LOGO    RCDATA "assets/logo.png"

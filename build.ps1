@@ -16,7 +16,7 @@ $flags = @(
     "-static", "-static-libgcc", "-static-libstdc++"
 )
 $appSources = @("src/main.cpp", "src/ui.cpp", "src/clicker.cpp", "src/config.cpp", "src/inject.cpp")
-$appInc     = @("-Isrc", "-Iinclude")
+$appInc     = @("-Isrc", "-Iinclude", "-I.")   # -I. picks up resource.h at the repo root
 $appLibs    = @("-luser32", "-lgdi32", "-lgdiplus", "-lwinmm", "-lshell32", "-lole32")
 
 function Resolve-Compiler {
@@ -51,6 +51,22 @@ function Resolve-Compiler {
     throw "MinGW-w64 g++ not found. Add g++ to PATH, pass -Cxx C:/path/to/g++.exe, or set `$env:CXX."
 }
 
+function Resolve-Windres {
+    param([string] $Compiler)
+    # windres ships in the same bin dir as g++; prefer that, then PATH.
+    $dir  = Split-Path $Compiler
+    $leaf = Split-Path $Compiler -Leaf
+    $sib  = Join-Path $dir ($leaf -replace 'g\+\+|c\+\+', 'windres')
+    if ((Split-Path $sib -Leaf) -ne $leaf -and (Test-Path $sib)) { return $sib }
+    foreach ($name in @("windres", "x86_64-w64-mingw32-windres")) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    $plain = Join-Path $dir "windres.exe"
+    if (Test-Path $plain) { return $plain }
+    throw "windres not found next to g++ ($dir) or on PATH; it is part of MinGW-w64 binutils."
+}
+
 function Resolve-Jdk {
     param([string] $Requested)
     $tries = @()
@@ -68,8 +84,13 @@ function Resolve-Jdk {
 $cxx = Resolve-Compiler $Cxx
 Write-Host "Using compiler: $cxx" -ForegroundColor DarkGray
 
+$windres = Resolve-Windres $cxx
+Write-Host "Compiling resources (icon + logo) ..." -ForegroundColor Cyan
+& $windres "app.rc" "--include-dir" "." "-O" "coff" "-o" "app.res.o"
+if ($LASTEXITCODE -ne 0) { throw "resource compile (app.rc) failed" }
+
 Write-Host "Building VanityClicker.exe ..." -ForegroundColor Cyan
-& $cxx @($flags + @("-mwindows") + $appInc + @("-o", "VanityClicker.exe") + $appSources + $appLibs)
+& $cxx @($flags + @("-mwindows") + $appInc + @("-o", "VanityClicker.exe") + $appSources + @("app.res.o") + $appLibs)
 if ($LASTEXITCODE -ne 0) { throw "VanityClicker.exe build failed" }
 
 function Test-Locked {

@@ -5,6 +5,8 @@
 #include "clicker.h"
 #include "config.h"
 #include "inject.h"
+#include "resource.h"
+#include "held.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <string>
@@ -20,6 +22,17 @@ static std::wstring agentDllPath() {
     return (k == std::wstring::npos ? L"." : s.substr(0, k)) + L"\\vanityagent.dll";
 }
 
+// Publish our PID so each injected agent can watch this process and unload itself when we exit
+// (normally or via a force-kill). The mapping handle is held for the whole process lifetime so the
+// section stays alive until the agent picks it up; the OS reclaims it on exit/kill.
+static void publishOwnerPid() {
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                  0, sizeof(DWORD), OWNER_MAP_NAME);
+    if (!m) return;
+    if (void* v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, sizeof(DWORD)))
+        *static_cast<DWORD*>(v) = GetCurrentProcessId();
+}
+
 static void applyRegion(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc);
     SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, CORNER, CORNER), TRUE);
@@ -33,7 +46,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         InvalidateRect(hwnd, nullptr, FALSE);
         static int tick = 0;
-        if (++tick % 8 == 0 && (g_set.left.gate || g_set.right.gate))   // ~1 s
+        // Inject unconditionally (not only when a gate is on): the agent's screen flag also drives
+        // the inventory drag-pause, and gates then respond instantly when toggled.
+        if (++tick % 8 == 0)   // ~1 s
             ensureAgentInjected(g_agentPath.c_str());
         return 0;
     }
@@ -80,6 +95,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     loadSettings(g_set);
     g_agentPath = agentDllPath();
+    publishOwnerPid();   // let injected agents self-unload when this process goes away
 
     WNDCLASSEXW wc = {};
     wc.cbSize        = sizeof(wc);
@@ -87,7 +103,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     wc.hInstance     = hInst;
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = kClass;
-    wc.hIcon = (HICON)LoadImageW(nullptr, L"assets\\app.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    wc.hIcon = wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));   // embedded resource
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(

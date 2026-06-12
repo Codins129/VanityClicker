@@ -1,12 +1,15 @@
 #include "ui.h"
 #include "config.h"
 #include "clicker.h"
+#include "resource.h"
 #include <windowsx.h>
 #include <objidl.h>
+#include <objbase.h>     // CreateStreamOnHGlobal
 #include <gdiplus.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 using namespace Gdiplus;
 
@@ -38,7 +41,8 @@ static bool g_hoverClose = false, g_hoverMin = false;
 
 // gdi+ resources
 static ULONG_PTR g_token = 0;
-static Image* g_logo = nullptr;
+static Image*    g_logo       = nullptr;
+static IStream*  g_logoStream = nullptr;   // kept alive: GDI+ decodes the logo lazily from it
 static Font *fWord=nullptr,*fTitle=nullptr,*fPill=nullptr,*fVal=nullptr,*fLabel=nullptr,*fHint=nullptr,*fTiny=nullptr;
 
 // ---- palette + draw helpers ----
@@ -79,6 +83,34 @@ static std::wstring exeDir() {
     return (k == std::wstring::npos) ? L"." : s.substr(0, k);
 }
 
+// Decode the logo from the IDR_LOGO resource embedded in the exe. Returns the Image and hands the
+// caller the backing IStream (which must outlive the Image, since GDI+ reads from it lazily).
+static Image* loadLogoResource(IStream** outStream) {
+    *outStream = nullptr;
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HRSRC src = FindResourceW(mod, MAKEINTRESOURCEW(IDR_LOGO), reinterpret_cast<LPCWSTR>(RT_RCDATA));
+    if (!src) return nullptr;
+    DWORD   size = SizeofResource(mod, src);
+    HGLOBAL res  = LoadResource(mod, src);
+    if (!res || !size) return nullptr;
+    void* data = LockResource(res);
+    if (!data) return nullptr;
+
+    HGLOBAL buf = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!buf) return nullptr;
+    void* p = GlobalLock(buf);
+    if (!p) { GlobalFree(buf); return nullptr; }
+    memcpy(p, data, size);
+    GlobalUnlock(buf);
+
+    IStream* stm = nullptr;
+    if (CreateStreamOnHGlobal(buf, TRUE, &stm) != S_OK) { GlobalFree(buf); return nullptr; }
+    Image* img = Image::FromStream(stm);
+    if (!img || img->GetLastStatus() != Ok) { delete img; stm->Release(); return nullptr; }
+    *outStream = stm;   // released (and buf freed) in uiShutdown
+    return img;
+}
+
 void uiInit(HWND owner) {
     GdiplusStartupInput gsi; GdiplusStartup(&g_token, &gsi, nullptr);
     static FontFamily ff(L"Segoe UI");
@@ -89,13 +121,18 @@ void uiInit(HWND owner) {
     fLabel = new Font(&ff, 11, FontStyleBold,    UnitPixel);
     fHint  = new Font(&ff, 10, FontStyleRegular, UnitPixel);
     fTiny  = new Font(&ff, 11, FontStyleBold,    UnitPixel);
-    std::wstring logo = exeDir() + L"\\assets\\logo.png";
-    g_logo = Image::FromFile(logo.c_str());
-    if (g_logo && g_logo->GetLastStatus() != Ok) { delete g_logo; g_logo = nullptr; }
+
+    g_logo = loadLogoResource(&g_logoStream);   // embedded in the exe
+    if (!g_logo) {                               // dev fallback: load from a sibling assets folder
+        std::wstring logo = exeDir() + L"\\assets\\logo.png";
+        g_logo = Image::FromFile(logo.c_str());
+        if (g_logo && g_logo->GetLastStatus() != Ok) { delete g_logo; g_logo = nullptr; }
+    }
     uiApplyTopmost(owner);
 }
 void uiShutdown() {
     delete g_logo;  g_logo = nullptr;
+    if (g_logoStream) { g_logoStream->Release(); g_logoStream = nullptr; }
     delete fWord; delete fTitle; delete fPill; delete fVal; delete fLabel; delete fHint; delete fTiny;
     if (g_token) { GdiplusShutdown(g_token); g_token = 0; }
 }

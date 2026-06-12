@@ -8,6 +8,10 @@
 
 volatile int g_rebindTarget = -1;
 
+// Synthetic press duration. The MIN_GAP_MS floor (~68 ms) keeps this safely below the gap, so the
+// game always polls at least one frame with the button held -- which is why every click registers.
+static const double HOLD_MS = 25.0;
+
 static HWND          g_owner          = nullptr;
 static HHOOK         g_hook           = nullptr;
 static HANDLE        g_engine         = nullptr;
@@ -55,22 +59,25 @@ static bool foregroundIsJavaw(HWND fg) {
     return last;
 }
 
-// SendInput marks its events LLMHF_INJECTED, so the hook below ignores them.
-static void sendLeft() {
-    INPUT in[2] = {};
-    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(2, in, sizeof(INPUT));
+// SendInput marks its events LLMHF_INJECTED, so the hook below ignores them. Down and up are sent
+// separately (not batched) so the engine can hold the button HOLD_MS between them -- a zero-length
+// press is unreliable; the game often misses it.
+static void sendButton(DWORD flag) {
+    INPUT in = {}; in.type = INPUT_MOUSE; in.mi.dwFlags = flag;
+    SendInput(1, &in, sizeof(INPUT));
 }
-static void sendRight() {
-    INPUT in[2] = {};
-    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-    SendInput(2, in, sizeof(INPUT));
-}
+static void sendLeftDown()  { sendButton(MOUSEEVENTF_LEFTDOWN);  }
+static void sendLeftUp()    { sendButton(MOUSEEVENTF_LEFTUP);    }
+static void sendRightDown() { sendButton(MOUSEEVENTF_RIGHTDOWN); }
+static void sendRightUp()   { sendButton(MOUSEEVENTF_RIGHTUP);   }
 
-// Gap until the next click, with optional jitter, never below the 15-CPS floor.
-static double nextGap(double cps) {
+// Inside a GUI the left clicker runs at a fixed 30 CPS (anti-cheat plausibility only matters for
+// combat). 30 CPS -> ~33 ms gap; HOLD_MS clamps to gap*0.45 (~15 ms) so each click still lands.
+static const double INV_CPS        = 30.0;
+static const double INV_MIN_GAP_MS = 1000.0 / INV_CPS;
+
+// Gap until the next click, with optional jitter, never below the given floor.
+static double nextGap(double cps, double minGap) {
     if (cps < CPS_MIN) cps = CPS_MIN;
     double base = 1000.0 / cps;
     double gap  = base;
@@ -79,7 +86,7 @@ static double nextGap(double cps) {
         std::uniform_real_distribution<double> d(-spread, spread);
         gap = base + d(g_rng);
     }
-    return gap < MIN_GAP_MS ? MIN_GAP_MS : gap;
+    return gap < minGap ? minGap : gap;
 }
 
 // Tracks the real button state; never swallows a click.
@@ -112,7 +119,10 @@ static DWORD WINAPI engineThread(LPVOID) {
 
     auto longAgo = clock::now() - std::chrono::hours(1);
     clock::time_point tLeft = longAgo, tRight = longAgo, lastHbTime = longAgo;
+    clock::time_point leftDownT = longAgo, rightDownT = longAgo;
     double gapLeft = MIN_GAP_MS, gapRight = MIN_GAP_MS;
+    double holdLeft = HOLD_MS, holdRight = HOLD_MS;
+    bool   leftPressed = false, rightPressed = false;   // a synthetic button is currently held down
     bool   prevKey[2] = { false, false };
     bool   prevLeftActive = false, prevRightActive = false;
     long   lastHb = 0; bool haveHb = false;
@@ -167,14 +177,15 @@ static DWORD WINAPI engineThread(LPVOID) {
         // Held-item gate. The agent is "live" only while its heartbeat keeps advancing; the
         // gates fail closed (no click) when it isn't.
         if (!g_held && (++openTry % 400 == 0)) openHeld();
-        bool heldWeapon = false, heldBlock = false, screenOpen = false;
+        bool heldWeapon = false, heldBlock = false, screenOpen = false, cursorSplittable = false;
         if (g_held) {
             long hb = g_held->heartbeat;
             if (!haveHb || hb != lastHb) { lastHb = hb; haveHb = true; lastHbTime = now; }
             g_agentLive = (msSince(lastHbTime) < 500.0);
-            heldWeapon  = g_held->weapon != 0;
-            heldBlock   = g_held->block  != 0;
-            screenOpen  = g_held->screen != 0;
+            heldWeapon       = g_held->weapon != 0;
+            heldBlock        = g_held->block  != 0;
+            screenOpen       = g_held->screen != 0;
+            cursorSplittable = g_held->splittable != 0;
         } else {
             g_agentLive = false;
         }
@@ -184,28 +195,66 @@ static DWORD WINAPI engineThread(LPVOID) {
         bool leftGateOK  = inInventory || !g_set.left.gate || (g_agentLive && heldWeapon);
         bool rightGateOK = !g_set.right.gate || (g_agentLive && heldBlock);
 
-        // A fresh press restarts the timer rather than clicking, so the first injected click
-        // waits a full gap instead of doubling up on the real press.
-        bool leftActive = active && g_physLeftDown && g_set.left.enabled && leftGateOK;
-        if (leftActive && !prevLeftActive) {
-            tLeft = now; gapLeft = nextGap(g_set.left.cps);
-        } else if (leftActive && msSince(tLeft) >= gapLeft) {
-            sendLeft();
-            tLeft = now; gapLeft = nextGap(g_set.left.cps);
-        }
-        prevLeftActive = leftActive;
+        // ---- left channel ----
+        // Each click is DOWN, held HOLD_MS, then UP -- a zero-length press is what made the old build
+        // drop clicks in the inventory; the hold makes every click land. Inside any GUI the left
+        // clicker runs at a fixed 30 CPS (combat keeps the slider value).
+        //
+        // Stack-split assist: while a GUI is open and the cursor is CARRYING a stackable item (blocks,
+        // food, materials -- never potions/armor/tools, which report not stackable), hand the button
+        // fully to the player. We mirror the physical button (assert one DOWN while held, release on
+        // release) and never auto-click, so click-to-place and drag-to-distribute both behave natively.
+        // Empty cursor or an unstackable item is unaffected.
+        bool leftHeld    = active && g_physLeftDown && g_set.left.enabled && leftGateOK;
+        bool splitMode   = screenOpen && cursorSplittable;
+        double leftCps   = screenOpen ? INV_CPS        : g_set.left.cps;
+        double leftFloor = screenOpen ? INV_MIN_GAP_MS : MIN_GAP_MS;
 
+        if (splitMode) {
+            // Hand the left button entirely to the player: release any synthetic press we hold, then
+            // inject nothing. A physical click-to-place or press->drag->release then behaves natively.
+            // (Asserting our own DOWN here makes the game see a double-click -> "collect all" -- which
+            // is why dragging did not work. The physical button alone produces a clean drag.)
+            if (leftPressed) { sendLeftUp(); leftPressed = false; }
+            prevLeftActive = false;   // a fresh click cycle starts when split mode ends
+        } else {
+            bool leftActive = leftHeld;
+            if (leftPressed && (msSince(leftDownT) >= holdLeft || !leftActive)) {
+                sendLeftUp(); leftPressed = false;     // release once the hold elapses (or channel off)
+            }
+            // A fresh activation restarts the timer rather than clicking, so the first injected click
+            // waits a full gap instead of doubling up on the real press.
+            if (leftActive && !prevLeftActive) {
+                tLeft = now; gapLeft = nextGap(leftCps, leftFloor);
+            } else if (leftActive && !leftPressed && msSince(tLeft) >= gapLeft) {
+                sendLeftDown();
+                leftPressed = true; leftDownT = now;
+                tLeft = now; gapLeft = nextGap(leftCps, leftFloor);
+                holdLeft = gapLeft * 0.45 < HOLD_MS ? gapLeft * 0.45 : HOLD_MS;
+            }
+            prevLeftActive = leftActive;
+        }
+
+        // ---- right channel ----
         bool rightActive = active && g_physRightDown && g_set.right.enabled && rightGateOK;
+        if (rightPressed && (msSince(rightDownT) >= holdRight || !rightActive)) {
+            sendRightUp(); rightPressed = false;
+        }
         if (rightActive && !prevRightActive) {
-            tRight = now; gapRight = nextGap(g_set.right.cps);
-        } else if (rightActive && msSince(tRight) >= gapRight) {
-            sendRight();
-            tRight = now; gapRight = nextGap(g_set.right.cps);
+            tRight = now; gapRight = nextGap(g_set.right.cps, MIN_GAP_MS);
+        } else if (rightActive && !rightPressed && msSince(tRight) >= gapRight) {
+            sendRightDown();
+            rightPressed = true; rightDownT = now;
+            tRight = now; gapRight = nextGap(g_set.right.cps, MIN_GAP_MS);
+            holdRight = gapRight * 0.45 < HOLD_MS ? gapRight * 0.45 : HOLD_MS;
         }
         prevRightActive = rightActive;
 
         Sleep(1);
     }
+
+    if (leftPressed)  sendLeftUp();    // never leave a synthetic button stuck down on shutdown
+    if (rightPressed) sendRightUp();
 
     timeEndPeriod(1);
     return 0;

@@ -1,5 +1,5 @@
-// vanityagent.dll -- JVMTI/JNI agent for Minecraft Java 1.8.9. Injected into javaw, it reads
-// the selected hotbar item every ~50 ms and publishes two flags (weapon, block) to shared
+// vanityagent.dll -- JVMTI/JNI agent for Minecraft Java 1.8.9. Injected into javaw, it reads the
+// hotbar/cursor item every ~16 ms and publishes flags (weapon, block, screen, splittable) to shared
 // memory for VanityClicker's gates. Read-only: it never touches input. Field/method names are
 // tried as MCP (dev) then SRG (prod); anything unresolved simply reports 0.
 #include <windows.h>
@@ -9,6 +9,28 @@
 #include "held.h"
 
 static jvmtiEnv* g_jvmti = nullptr;
+static HMODULE   g_self  = nullptr;   // this DLL, for self-unload via FreeLibraryAndExitThread
+static JavaVM*   g_vm    = nullptr;   // attached VM, detached before unloading
+static HANDLE    g_owner = nullptr;   // handle to the VanityClicker process; signaled when it exits
+
+// Has VanityClicker gone away (closed or force-killed)? Lazily opens the owner section it published,
+// then a SYNCHRONIZE handle to that process; the handle goes signaled the moment the process dies,
+// however it died. Fails safe (reports "alive") until it can establish the handle.
+static bool ownerGone() {
+    if (!g_owner) {
+        HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, OWNER_MAP_NAME);
+        if (!m) return false;
+        DWORD pid = 0;
+        if (DWORD* p = (DWORD*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(DWORD))) {
+            pid = *p; UnmapViewOfFile(p);
+        }
+        CloseHandle(m);
+        if (!pid) return false;
+        g_owner = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (!g_owner) return false;
+    }
+    return WaitForSingleObject(g_owner, 0) == WAIT_OBJECT_0;
+}
 
 static HeldState* mapState() {
     HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
@@ -52,30 +74,44 @@ static jmethodID method(JNIEnv* env, jclass k, const char* mcp, const char* srg,
     return m;
 }
 
+static void agentLog(const wchar_t* msg) {
+    OutputDebugStringW(L"[vanityagent] "); OutputDebugStringW(msg); OutputDebugStringW(L"\n");
+}
+
 static DWORD WINAPI agentMain(LPVOID) {
-    HANDLE once = CreateMutexW(nullptr, FALSE, L"Local\\VanityClickerAgentOnce");
-    if (once && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    agentLog(L"thread start");
 
-    HeldState* state = mapState();
-    if (!state) return 0;
+    HeldState* state = nullptr;
+    while (!(state = mapState())) Sleep(200);   // shared memory maps immediately, but be patient
 
-    HMODULE jvm = GetModuleHandleW(L"jvm.dll");
-    if (!jvm) return 0;
-    typedef jint (JNICALL *GetVMs)(JavaVM**, jsize, jsize*);
-    auto getVMs = reinterpret_cast<GetVMs>(
-                      reinterpret_cast<void*>(GetProcAddress(jvm, "JNI_GetCreatedJavaVMs")));
-    JavaVM* vms[1]; jsize cnt = 0;
-    if (!getVMs || getVMs(vms, 1, &cnt) != JNI_OK || cnt < 1) return 0;
-
+    // Wait for the JVM and attach, retrying forever. Injection can beat Minecraft's startup; the old
+    // code gave up on the first miss, which left the agent permanently dead for that process.
     JNIEnv* env = nullptr;
-    if (vms[0]->AttachCurrentThread((void**)&env, nullptr) != JNI_OK) return 0;
-    if (vms[0]->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_0) != JNI_OK) return 0;
+    for (;;) {
+        if (ownerGone()) { agentLog(L"owner gone before attach -> unloading"); FreeLibraryAndExitThread(g_self, 0); }
+        HMODULE jvm = GetModuleHandleW(L"jvm.dll");
+        if (jvm) {
+            typedef jint (JNICALL *GetVMs)(JavaVM**, jsize, jsize*);
+            auto getVMs = reinterpret_cast<GetVMs>(
+                              reinterpret_cast<void*>(GetProcAddress(jvm, "JNI_GetCreatedJavaVMs")));
+            JavaVM* vms[1]; jsize cnt = 0;
+            if (getVMs && getVMs(vms, 1, &cnt) == JNI_OK && cnt >= 1 &&
+                vms[0]->AttachCurrentThread((void**)&env, nullptr) == JNI_OK &&
+                vms[0]->GetEnv((void**)&g_jvmti, JVMTI_VERSION_1_0) == JNI_OK) {
+                g_vm = vms[0];
+                break;
+            }
+        }
+        Sleep(200);
+    }
+    agentLog(L"attached to JVM");
+    bool loggedMc = false;
 
     // Resolved lazily: Minecraft classes load over time and the player exists only in-world.
     jclass    mcClass = nullptr, invClass = nullptr, stackClass = nullptr;
     jclass    clsSword = nullptr, clsAxe = nullptr, clsBlock = nullptr;
     jfieldID  fThe = nullptr, fThePlayer = nullptr, fInventory = nullptr, fScreen = nullptr;
-    jmethodID midCurrent = nullptr, midGetItem = nullptr;
+    jmethodID midCurrent = nullptr, midGetItem = nullptr, midItemStack = nullptr, midStackable = nullptr;
     jobject   mc = nullptr;
 
     for (;;) {
@@ -92,7 +128,10 @@ static DWORD WINAPI agentMain(LPVOID) {
         }
         if (mcClass && fThe && !mc) {
             jobject m = env->GetStaticObjectField(mcClass, fThe);
-            if (m) { mc = env->NewGlobalRef(m); env->DeleteLocalRef(m); }
+            if (m) {
+                mc = env->NewGlobalRef(m); env->DeleteLocalRef(m);
+                if (!loggedMc) { agentLog(L"Minecraft singleton resolved"); loggedMc = true; }
+            }
         }
         if (!clsSword)  clsSword  = findClass(env, "Lnet/minecraft/item/ItemSword;");
         if (!clsAxe)    clsAxe    = findClass(env, "Lnet/minecraft/item/ItemAxe;");
@@ -101,10 +140,15 @@ static DWORD WINAPI agentMain(LPVOID) {
         if (invClass && !midCurrent)
             midCurrent = method(env, invClass, "getCurrentItem", "func_70448_g",
                                 "()Lnet/minecraft/item/ItemStack;");
+        if (invClass && !midItemStack)   // the stack held on the cursor while a GUI is open
+            midItemStack = method(env, invClass, "getItemStack", "func_70445_o",
+                                  "()Lnet/minecraft/item/ItemStack;");
         if (!stackClass) stackClass = findClass(env, "Lnet/minecraft/item/ItemStack;");
         if (stackClass && !midGetItem)
             midGetItem = method(env, stackClass, "getItem", "func_77973_b",
                                 "()Lnet/minecraft/item/Item;");
+        if (stackClass && !midStackable)   // ItemStack.isStackable(): maxStackSize > 1 and not a damaged tool
+            midStackable = method(env, stackClass, "isStackable", "func_77985_e", "()Z");
 
         // inventory is declared on EntityPlayer; resolve it from the live player's class.
         if (mc && fThePlayer && !fInventory) {
@@ -124,7 +168,7 @@ static DWORD WINAPI agentMain(LPVOID) {
             if (scr) { screen = 1; env->DeleteLocalRef(scr); }
         }
 
-        long weapon = 0, block = 0;
+        long weapon = 0, block = 0, splittable = 0;
         if (mc && fThePlayer && fInventory && midCurrent && midGetItem) {
             jobject player = env->GetObjectField(mc, fThePlayer);
             if (player) {
@@ -141,6 +185,15 @@ static DWORD WINAPI agentMain(LPVOID) {
                         }
                         env->DeleteLocalRef(stack);
                     }
+                    // Cursor item: a stackable stack being carried means a drag is a stack split.
+                    // ItemStack.isStackable() is false for potions, armor, tools, weapons (max stack 1).
+                    if (midItemStack && midStackable) {
+                        jobject cursor = env->CallObjectMethod(inv, midItemStack);
+                        if (cursor) {
+                            if (env->CallBooleanMethod(cursor, midStackable)) splittable = 1;
+                            env->DeleteLocalRef(cursor);
+                        }
+                    }
                     env->DeleteLocalRef(inv);
                 }
                 env->DeleteLocalRef(player);
@@ -148,16 +201,39 @@ static DWORD WINAPI agentMain(LPVOID) {
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
 
-        state->weapon = weapon;
-        state->block  = block;
-        state->screen = screen;
-        state->heartbeat++;
-        Sleep(50);
+        // Only the Minecraft process advances the heartbeat. A non-MC javaw (IDE, Gradle daemon)
+        // never resolves the Minecraft singleton, so it never marks the agent "live" -- which keeps
+        // injecting into every javaw harmless.
+        if (mc) {
+            state->weapon     = weapon;
+            state->block      = block;
+            state->screen     = screen;
+            state->splittable = splittable;
+            state->heartbeat++;
+        }
+
+        // VanityClicker closed or was killed: clean up and unload this DLL from javaw.
+        if (ownerGone()) {
+            agentLog(L"owner gone -> unloading agent");
+            if (mc)         env->DeleteGlobalRef(mc);
+            if (mcClass)    env->DeleteGlobalRef(mcClass);
+            if (invClass)   env->DeleteGlobalRef(invClass);
+            if (stackClass) env->DeleteGlobalRef(stackClass);
+            if (clsSword)   env->DeleteGlobalRef(clsSword);
+            if (clsAxe)     env->DeleteGlobalRef(clsAxe);
+            if (clsBlock)   env->DeleteGlobalRef(clsBlock);
+            if (g_vm)    g_vm->DetachCurrentThread();
+            if (state)   UnmapViewOfFile(state);
+            if (g_owner) CloseHandle(g_owner);
+            FreeLibraryAndExitThread(g_self, 0);   // unmaps the DLL and exits this thread; never returns
+        }
+        Sleep(16);   // ~60 Hz: the cursor/screen flags engage within a frame, inside the click gap
     }
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = self;
         DisableThreadLibraryCalls(self);
         CreateThread(nullptr, 0, agentMain, nullptr, 0, nullptr);
     }
