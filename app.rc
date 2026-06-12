@@ -1,5 +1,10 @@
-// Links the icon and logo into VanityClicker.exe so it ships self-contained.
+// Links the icon, logo, and (when built) the JVMTI agent into VanityClicker.exe so it ships
+// self-contained and runs from anywhere. HAVE_AGENT is defined by build.ps1 when vanityagent.dll
+// exists; without a JDK the agent isn't built and the exe falls back to a sibling DLL.
 #include "resource.h"
 
 IDI_APPICON ICON   "assets/app.ico"
 IDR_LOGO    RCDATA "assets/logo.png"
+#ifdef HAVE_AGENT
+IDR_AGENT   RCDATA "vanityagent.dll"
+#endif

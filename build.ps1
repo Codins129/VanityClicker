@@ -81,18 +81,6 @@ function Resolve-Jdk {
     return $null
 }
 
-$cxx = Resolve-Compiler $Cxx
-Write-Host "Using compiler: $cxx" -ForegroundColor DarkGray
-
-$windres = Resolve-Windres $cxx
-Write-Host "Compiling resources (icon + logo) ..." -ForegroundColor Cyan
-& $windres "app.rc" "--include-dir" "." "-O" "coff" "-o" "app.res.o"
-if ($LASTEXITCODE -ne 0) { throw "resource compile (app.rc) failed" }
-
-Write-Host "Building VanityClicker.exe ..." -ForegroundColor Cyan
-& $cxx @($flags + @("-mwindows") + $appInc + @("-o", "VanityClicker.exe") + $appSources + @("app.res.o") + $appLibs)
-if ($LASTEXITCODE -ne 0) { throw "VanityClicker.exe build failed" }
-
 function Test-Locked {
     param([string] $Path)
     if (-not (Test-Path $Path)) { return $false }
@@ -100,18 +88,41 @@ function Test-Locked {
     catch { return $true }
 }
 
+$cxx = Resolve-Compiler $Cxx
+Write-Host "Using compiler: $cxx" -ForegroundColor DarkGray
+$windres = Resolve-Windres $cxx
+
+# 1) Build the agent DLL first so it can be embedded into the exe below.
 $jdk = Resolve-Jdk $JdkHome
 if ($jdk -and (Test-Locked "vanityagent.dll")) {
-    Write-Host "vanityagent.dll is in use (Minecraft is running) -- kept the existing one." -ForegroundColor Yellow
+    Write-Host "vanityagent.dll is in use (Minecraft is running) -- embedding the existing one." -ForegroundColor Yellow
     Write-Host "Close Minecraft and rebuild if you changed the agent." -ForegroundColor Yellow
-    Write-Host "Done. VanityClicker.exe" -ForegroundColor Green
 } elseif ($jdk) {
     Write-Host "Building vanityagent.dll (JDK: $jdk) ..." -ForegroundColor Cyan
     $inc = @("-Iinclude", "-I$jdk/include", "-I$jdk/include/win32")
     & $cxx @($flags + @("-shared") + $inc + @("-o", "vanityagent.dll", "agent/agent.cpp", "-luser32"))
     if ($LASTEXITCODE -ne 0) { throw "vanityagent.dll build failed" }
-    Write-Host "Done. VanityClicker.exe + vanityagent.dll" -ForegroundColor Green
 } else {
-    Write-Host "No JDK found (set `$env:JDK_HOME) -- skipped vanityagent.dll." -ForegroundColor Yellow
-    Write-Host "VanityClicker.exe is built; Weapons-only / Blocks-only need the agent to function." -ForegroundColor Yellow
+    Write-Host "No JDK found (set `$env:JDK_HOME) -- building without an embedded agent." -ForegroundColor Yellow
+    Write-Host "Weapons-only / Blocks-only / stack-split need the agent; set JDK_HOME and rebuild." -ForegroundColor Yellow
+}
+
+# 2) Compile resources. Embed vanityagent.dll into the exe when present (-DHAVE_AGENT) so the exe
+#    is fully self-contained -- it extracts and injects the agent itself, no sibling DLL required.
+$haveAgent = Test-Path "vanityagent.dll"
+$resArgs   = @("app.rc", "--include-dir", ".")
+if ($haveAgent) { $resArgs += "-DHAVE_AGENT" }
+Write-Host ("Compiling resources (icon + logo{0}) ..." -f $(if ($haveAgent) { " + embedded agent" } else { "" })) -ForegroundColor Cyan
+& $windres @($resArgs + @("-O", "coff", "-o", "app.res.o"))
+if ($LASTEXITCODE -ne 0) { throw "resource compile (app.rc) failed" }
+
+# 3) Build the exe (links the resources).
+Write-Host "Building VanityClicker.exe ..." -ForegroundColor Cyan
+& $cxx @($flags + @("-mwindows") + $appInc + @("-o", "VanityClicker.exe") + $appSources + @("app.res.o") + $appLibs)
+if ($LASTEXITCODE -ne 0) { throw "VanityClicker.exe build failed" }
+
+if ($haveAgent) {
+    Write-Host "Done. VanityClicker.exe (agent embedded -- runs standalone from anywhere)" -ForegroundColor Green
+} else {
+    Write-Host "Done. VanityClicker.exe (no embedded agent -- gates/stack-split disabled)" -ForegroundColor Green
 }

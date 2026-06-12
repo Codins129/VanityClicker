@@ -22,6 +22,35 @@ static std::wstring agentDllPath() {
     return (k == std::wstring::npos ? L"." : s.substr(0, k)) + L"\\vanityagent.dll";
 }
 
+// The agent DLL is embedded in the exe (resource IDR_AGENT) so the app runs from anywhere. Extract
+// it next to the config file and return that path for injection. Returns "" when no agent is
+// embedded (a no-JDK build) so the caller can fall back to a sibling vanityagent.dll.
+static std::wstring extractAgent() {
+    HMODULE self = GetModuleHandleW(nullptr);
+    HRSRC   src  = FindResourceW(self, MAKEINTRESOURCEW(IDR_AGENT), reinterpret_cast<LPCWSTR>(RT_RCDATA));
+    if (!src) return L"";
+    DWORD   size = SizeofResource(self, src);
+    HGLOBAL res  = LoadResource(self, src);
+    if (!res || !size) return L"";
+    void*   data = LockResource(res);
+    if (!data) return L"";
+
+    std::wstring cfg = configPath();                 // ...\VanityClicker\config.ini (dir is created)
+    size_t k = cfg.find_last_of(L"\\/");
+    std::wstring path = (k == std::wstring::npos ? L"." : cfg.substr(0, k)) + L"\\vanityagent.dll";
+
+    // Overwrite with the current build. If it's locked (still loaded in a javaw from a prior run),
+    // the write fails and we reuse the existing, identical file.
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(f, data, size, &wrote, nullptr);
+        CloseHandle(f);
+    }
+    return path;
+}
+
 // Publish our PID so each injected agent can watch this process and unload itself when we exit
 // (normally or via a force-kill). The mapping handle is held for the whole process lifetime so the
 // section stays alive until the agent picks it up; the OS reclaims it on exit/kill.
@@ -94,7 +123,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     loadSettings(g_set);
-    g_agentPath = agentDllPath();
+    g_agentPath = extractAgent();                              // embedded agent -> %APPDATA% path
+    if (g_agentPath.empty()) g_agentPath = agentDllPath();     // no-JDK build: fall back to a sibling DLL
     publishOwnerPid();   // let injected agents self-unload when this process goes away
 
     WNDCLASSEXW wc = {};
